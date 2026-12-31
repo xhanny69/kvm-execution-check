@@ -152,7 +152,7 @@ jobs:
           done
           note 'virtax_host=loaded dkms=installed'
           phase cluster-api
-          export VIRTAX_API="127.0.0.1:7400"
+          export VIRTAX_API="127.0.0.1"
           VIRTAX_API_KEY=$(<.virtax-state/api-key)
           [[ -n $VIRTAX_API_KEY ]]
           export VIRTAX_API_KEY
@@ -176,11 +176,13 @@ jobs:
           phase address-scope
           vx range list --json >ranges.json
           jq -e '(.ranges|length)==2 and ([.ranges[]|select(.name=="lab" and .use=="ports" and .blocks==["192.0.2.10/32"] and ((.held // [])|length)==0)]|length)==1' ranges.json
+          phase ingress-scope
           jq -e --arg host "$addr" '[.ranges[]|select(.name=="ports" and .use=="ports" and .blocks==[($host+"/32")] and .held[0].address==$host and .held[0].by=="ingress-0" and (.held|length)==1)]|length==1' ranges.json
           ip -j -4 addr show | jq -e 'all(.[].addr_info[]; .local!="192.0.2.10")'
           note 'lab=unheld separate_ingress=yes'
           phase topology
           jq -e '.build=="c4473dc9b62ba4b2" and .rules==15' version.json
+          phase node-address
           jq -e '.controls[0].at | endswith(".251")' nodes.json
           note 'topology=consistent loopback_api=yes rules=15'
           phase reservation
