@@ -247,8 +247,12 @@ jobs:
           [[ $answer == x86_64:42 ]]
           note "guest_exec=$answer"
           phase client-test
-          [[ $(ss -H -ltn 'sport = :7400' | awk '{print $4}') == '127.0.0.1:7400' ]]
-          note 'api_listener=loopback_only'
+          ctl=$(jq -er '.controls[0].at' nodes.json)
+          case "$ctl" in 10.255.255.251|172.31.255.251|192.168.255.251) ;; *) exit 20;; esac
+          listeners=$(ss -H -ltn 'sport = :7400' | awk '{print $4}' | LC_ALL=C sort)
+          expected=$(printf '%s\n' '127.0.0.1:7400' "$ctl:7400" | LC_ALL=C sort)
+          [[ $listeners == "$expected" ]] || { note 'api_listener=mismatch'; exit 21; }
+          note 'api_listeners=loopback+control_only'
           ulimit -c 0
           mkdir -m 700 trial
           tar -xJf "$RUNNER_TEMP/fixture.tar.xz" -C trial --no-same-owner
