@@ -75,9 +75,12 @@ jobs:
               return 0;
           }
           C
-          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-            timeout -k 2s 10s "$RUNNER_TEMP/check-kvm"
-          else
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             test "$(stat -c %G /dev/kvm)" = kvm
-            sudo -n -u "$(id -un)" -g kvm -- /usr/bin/timeout -k 2s 10s "$RUNNER_TEMP/check-kvm"
+            original_acl=$(getfacl -cpn /dev/kvm)
+            restore_acl() { printf '%s\n' "$original_acl" | sudo -n /usr/bin/setfacl --set-file=- /dev/kvm; }
+            trap restore_acl EXIT
+            sudo -n /usr/bin/setfacl -m "u:$(id -u):rw" /dev/kvm
           fi
+          test -r /dev/kvm && test -w /dev/kvm
+          timeout -k 2s 10s "$RUNNER_TEMP/check-kvm"
