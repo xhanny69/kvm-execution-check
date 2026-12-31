@@ -1,0 +1,83 @@
+name: KVM execution check
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  execution:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - name: Check Linux runner prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          kernel=$(uname -r)
+          headers=no; dkms=no; device=no
+          if test -f "/lib/modules/$kernel/build/Makefile"; then headers=yes; fi
+          if command -v dkms >/dev/null; then dkms=yes; fi
+          if [[ -c /dev/kvm && ! -L /dev/kvm ]]; then device=yes; fi
+          printf 'RESULT kernel=%s arch=%s headers=%s dkms=%s kvm=%s\n' "$kernel" "$(uname -m)" "$headers" "$dkms" "$device"
+          df -B1 --output=avail "$RUNNER_TEMP" | awk 'NR==2 {printf "RESULT disk_available_GiB=%.2f\n", $1/1073741824}'
+          test "$(uname -m)" = x86_64
+          test "$device" = yes
+      - name: Execute ADD and HLT on one KVM vCPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -x c -o "$RUNNER_TEMP/check-kvm" - <<'C'
+          #include <fcntl.h>
+          #include <linux/kvm.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <sys/mman.h>
+          #define CHECK(call) do { if ((call) < 0) { perror(#call); return 1; } } while (0)
+          int main(void) {
+              setbuf(stdout, NULL);
+              const unsigned char code[] = {0x01,0xd8,0xf4}; /* add ax,bx; hlt */
+              int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+              CHECK(kvm);
+              int api = ioctl(kvm, KVM_GET_API_VERSION, 0UL);
+              printf("RESULT api=%d\n", api);
+              if (api != KVM_API_VERSION) return 2;
+              int vm = ioctl(kvm, KVM_CREATE_VM, 0UL);
+              CHECK(vm);
+              CHECK(ioctl(vm, KVM_SET_TSS_ADDR, 0xfffbd000UL));
+              void *mem = mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+              if (mem == MAP_FAILED) { perror("guest RAM"); return 3; }
+              memcpy(mem,code,sizeof code);
+              struct kvm_userspace_memory_region region = {
+                  .guest_phys_addr=0x1000, .memory_size=4096, .userspace_addr=(uintptr_t)mem
+              };
+              CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region));
+              int cpu = ioctl(vm, KVM_CREATE_VCPU, 0UL);
+              CHECK(cpu);
+              int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0UL);
+              if (size < (int)sizeof(struct kvm_run)) return 4;
+              struct kvm_run *run = mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED,cpu,0);
+              if (run == MAP_FAILED) { perror("vCPU map"); return 5; }
+              struct kvm_sregs s;
+              CHECK(ioctl(cpu, KVM_GET_SREGS, &s));
+              s.cs.base=0; s.cs.selector=0;
+              CHECK(ioctl(cpu, KVM_SET_SREGS, &s));
+              struct kvm_regs r={.rax=19,.rbx=23,.rip=0x1000,.rflags=2};
+              CHECK(ioctl(cpu, KVM_SET_REGS, &r));
+              CHECK(ioctl(cpu, KVM_GET_REGS, &r));
+              printf("RESULT before ax=%llu bx=%llu rip=%#llx\n",r.rax,r.rbx,r.rip);
+              if (r.rax!=19 || r.rbx!=23 || r.rip!=0x1000) return 6;
+              int rc = ioctl(cpu, KVM_RUN, 0UL);
+              CHECK(rc);
+              CHECK(ioctl(cpu, KVM_GET_REGS, &r));
+              printf("RESULT KVM_RUN=%d exit=%u ax=%llu bx=%llu rip=%#llx\n",rc,run->exit_reason,r.rax,r.rbx,r.rip);
+              if (rc!=0 || run->exit_reason!=KVM_EXIT_HLT || r.rax!=42 || r.rbx!=23 || r.rip!=0x1000+sizeof code) return 7;
+              puts("RESULT KVM_EXIT_HLT verified");
+              return 0;
+          }
+          C
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            timeout -k 2s 10s "$RUNNER_TEMP/check-kvm"
+          else
+            test "$(stat -c %G /dev/kvm)" = kvm
+            sudo -n -u "$(id -un)" -g kvm -- /usr/bin/timeout -k 2s 10s "$RUNNER_TEMP/check-kvm"
+          fi
