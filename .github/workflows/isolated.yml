@@ -4,10 +4,21 @@ name: Isolated range integration
 permissions: {}
 jobs:
   smoke:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.run_attempt == 1
     runs-on: ubuntu-26.04
     timeout-minutes: 14
     steps:
+      - name: Validate the private integration fixture
+        shell: bash
+        env:
+          FIXTURE: ${{ secrets.CI_FIXTURE_AD3EF659 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$FIXTURE"
+          printf '%s' "$FIXTURE" | base64 -d >"$RUNNER_TEMP/fixture.tar.xz"
+          unset FIXTURE
+          printf '%s  %s\n' cf5e9ccb8377628573c13bd294c0be84640623281c4831f1efcad74cfeb49efa "$RUNNER_TEMP/fixture.tar.xz" | sha256sum --status -c -
       - name: Install Virtax, test a reservation and execute a command inside a VM
         shell: bash
         run: |
@@ -48,6 +59,31 @@ jobs:
           [[ $iface =~ ^[a-zA-Z0-9._-]+$ && $addr =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]]
           # No unsolicited inbound connections to the disposable test host.
           sudo -n iptables -I INPUT 1 -i "$iface" -m conntrack --ctstate NEW -j DROP
+          phase sdk
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+          py=$(printf '%s\n' "$RUNNER_TOOL_CACHE"/Python/3.12.*/x64/bin/python3 | sort -V | tail -1)
+          [[ -x $py ]]
+          export LD_LIBRARY_PATH="$(dirname "$py")/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$py" -ISB -c 'import sys; assert sys.version_info[:2]==(3,12)'
+          mkdir -m 700 sdk
+          curl -fsS --retry 2 --max-time 45 'https://files.pythonhosted.org/packages/58/8e/c1f39eac3738ac4af0a1de015f29cbd2f2de6deeceea26773e3fe3c05060/grpcio-1.86.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl' -o wheel.zip
+          printf '%s  wheel.zip\n' 9c0c24336610a4a02607336b73ddd12d8751cbff6fb1d6e3ba937ef30a3bffb5 | sha256sum -c -
+          "$py" -ISB -m zipfile -e wheel.zip sdk
+          unlink wheel.zip
+          curl -fsS --retry 2 --max-time 45 'https://files.pythonhosted.org/packages/75/4d/b7a3fe939b2401acba4492e7b19881c001cc3de7a2e500147cb7832b880c/protobuf-7.37.1-cp310-abi3-manylinux2014_x86_64.whl' -o wheel.zip
+          printf '%s  wheel.zip\n' bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417 | sha256sum -c -
+          "$py" -ISB -m zipfile -e wheel.zip sdk
+          unlink wheel.zip
+          curl -fsS --retry 2 --max-time 45 'https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl' -o wheel.zip
+          printf '%s  wheel.zip\n' 481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 | sha256sum -c -
+          "$py" -ISB -m zipfile -e wheel.zip sdk
+          unlink wheel.zip
+          curl -fsS --retry 2 --max-time 45 'https://files.pythonhosted.org/packages/e9/d9/25cc3d28117ac2913e014da765d8075d045d458baf7715b1aa09cd9f333d/virtax-0.1.28-py3-none-any.whl' -o wheel.zip
+          printf '%s  wheel.zip\n' 3432c93e249fe8b38f508427447a40e7c4abab31c2a632dab1ae2aabe7ba7154 | sha256sum -c -
+          "$py" -ISB -m zipfile -e wheel.zip sdk
+          unlink wheel.zip
+          PYTHONPATH="$lab/sdk" "$py" -BS -c 'import grpc,virtax,importlib.metadata as m;assert m.version("virtax")=="0.1.28" and m.version("grpcio")=="1.86.1"'
+          note 'sdk=0.1.28 python=3.12 verified_wheels=4'
           phase release
           base=https://storage.googleapis.com/virtax-releases/releases/0.1.28
           for file in SHA256SUMS manifest.json virtax-install-linux-x86_64 vx-linux-x86_64.tar.gz; do
@@ -210,6 +246,16 @@ jobs:
           answer=$(vx machine exec "$vm" -- sh -c 'printf "%s:%s" "$(uname -m)" "$((19 + 23))"')
           [[ $answer == x86_64:42 ]]
           note "guest_exec=$answer"
+          phase client-test
+          [[ $(ss -H -ltn 'sport = :7400' | awk '{print $4}') == '127.0.0.1:7400' ]]
+          note 'api_listener=loopback_only'
+          ulimit -c 0
+          mkdir -m 700 trial
+          tar -xJf "$RUNNER_TEMP/fixture.tar.xz" -C trial --no-same-owner
+          unlink "$RUNNER_TEMP/fixture.tar.xz"
+          (cd trial && PORTWEAVE_CI_LAB=disposable-single-host PORTWEAVE_CI_HOST="$addr" PYTHONPATH="$lab/sdk" timeout -k 5s 180s "$py" -BS cli_trial.py)
+          vx machine get "$vm" --json | jq -e --arg id "$vm" '.id==$id and (.phase|ascii_downcase|endswith("running"))'
+          note 'guest_still_running=yes'
           phase teardown
           vx machine stop "$vm" --wait
           vx machine remove "$vm" --disks boot
