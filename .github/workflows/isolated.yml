@@ -1,0 +1,215 @@
+name: Isolated range integration
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 14
+    steps:
+      - name: Install Virtax, test a reservation and execute a command inside a VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab=$(mktemp -d "$RUNNER_TEMP/virtax.XXXXXXXX")
+          cd "$lab"
+          exec 3>&1 4>&2
+          exec >"$lab/private.log" 2>&1
+          step=preflight
+          note() { printf 'CHECK %s\n' "$*" >&3; }
+          phase() { step=$1; note "stage=$step"; }
+          finish() {
+            rc=$?
+            trap - EXIT
+            set +e
+            if ((rc)); then
+              note "failed_stage=$step status=$rc"
+              for tag in 'no space left' 'permission denied' 'not found' 'temporary failure' 'connection refused' 'timed out' 'unreachable' 'denied' 'invalid' 'could not resolve' 'preflight refused' 'not supported' 'failed to build' 'unsupported' 'too many requests' 'not ready' 'not enough' 'no such file' 'address already in use' 'overlap' 'unauthorized' 'unexpected argument' 'is required' 'not permitted' 'failed to start' 'rate limit' 'mismatch' 'unavailable' 'host key verification' 'is not running' 'not installed' 'failed' 'not allowed' 'refused' 'ssh:' 'not a directory' 'kernel module' 'installing virtax-host' 'joined worker' 'joined ingress' 'machine creation' 'parse error' 'jq: error' 'not available' 'in use' 'requires' 'no matching' 'missing' 'cannot' 'not on' 'not found in' 'no space' 'failed to fetch' 'wrong' 'unknown' 'kernel headers' 'dry run' 'configuration error' 'blocked' 'exited' 'timed out' 'was killed' 'could not' 'not enough memory' 'no worker' 'authentication' 'not valid' 'unexpected' 'not enabled' 'does not' 'overlaps' 'no route' 'not reachable' 'not supported by' 'no longer' 'exit status' 'waiting for' 'condition' 'no space' 'at least' 'panic' 'protocol error'; do
+                if grep -Fqi -- "$tag" private.log; then note "diagnostic=$tag"; fi
+              done
+            fi
+            if [[ -s sshd.pid ]]; then sudo -n kill "$(<sshd.pid)"; fi
+            if [[ -f "$HOME/.ssh/config" ]] && cmp -s client.conf "$HOME/.ssh/config"; then unlink "$HOME/.ssh/config"; fi
+            unset VIRTAX_API_KEY
+            cd "$RUNNER_TEMP"
+            if [[ $lab == "$RUNNER_TEMP"/virtax.???????? ]]; then rm -rf -- "$lab"; fi
+            exit "$rc"
+          }
+          trap finish EXIT
+          [[ $(uname -m) == x86_64 && -c /dev/kvm && -f /lib/modules/$(uname -r)/build/Makefile ]]
+          dpkg --compare-versions "$(uname -r)" ge 6.17
+          avail=$(df -B1 --output=avail /var/lib | awk 'NR==2{print $1}')
+          ((avail > 36*1024*1024*1024))
+          note "kernel=$(uname -r) free_GiB=$((avail/1024/1024/1024))"
+          iface=$(ip -j -4 route show default | jq -er '.[0].dev')
+          addr=$(ip -j -4 addr show dev "$iface" | jq -er '.[0].addr_info | map(select(.scope=="global")) | .[0].local')
+          [[ $iface =~ ^[a-zA-Z0-9._-]+$ && $addr =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]]
+          # No unsolicited inbound connections to the disposable test host.
+          sudo -n iptables -I INPUT 1 -i "$iface" -m conntrack --ctstate NEW -j DROP
+          phase release
+          base=https://storage.googleapis.com/virtax-releases/releases/0.1.28
+          for file in SHA256SUMS manifest.json virtax-install-linux-x86_64 vx-linux-x86_64.tar.gz; do
+            curl -fsS --retry 2 --max-time 60 "$base/$file" -o "$file"
+          done
+          printf '%s  SHA256SUMS\n' eac0ad1a14ba08af7c18eb1143dff65511a096b8732f6c08796323ecae8a85e1 | sha256sum -c -
+          sha256sum --ignore-missing -c SHA256SUMS
+          jq -e '.version=="0.1.28" and .commit=="bb0563d86d3d49b924a08c09c78677dde611eddb"' manifest.json
+          chmod 700 virtax-install-linux-x86_64
+          tar -xzf vx-linux-x86_64.tar.gz vx
+          ./vx version --json | jq -e '.release=="0.1.28"'
+          note 'release=0.1.28 verified'
+          phase dependencies
+          if [[ ! -x /usr/sbin/sshd ]]; then sudo -n systemctl mask --runtime ssh.service ssh.socket; fi
+          sudo -n apt-get -o Acquire::Retries=2 update -qq
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dkms openssh-server build-essential
+          command -v dkms
+          note "dkms=$(dpkg-query -W -f='${Version}' dkms)"
+          phase loopback-transport
+          # Fresh, job-only identities. Both SSH endpoints are on loopback.
+          mkdir -p "$HOME/.ssh"
+          [[ ! -e "$HOME/.ssh/config" ]]
+          ssh-keygen -q -t ed25519 -N '' -f "$lab/host"
+          ssh-keygen -q -t ed25519 -N '' -f "$lab/client"
+          printf '[127.0.0.1]:22222 %s\n' "$(<host.pub)" >known_hosts
+          cat >client.conf <<EOF
+          Host ci-local
+            HostName 127.0.0.1
+            User $(id -un)
+            Port 22222
+            IdentityFile $lab/client
+            IdentitiesOnly yes
+            UserKnownHostsFile $lab/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+          EOF
+          install -m 600 client.conf "$HOME/.ssh/config"
+          cat >server.conf <<EOF
+          ListenAddress 127.0.0.1
+          Port 22222
+          HostKey $lab/host
+          PidFile $lab/sshd.pid
+          AuthorizedKeysFile $lab/client.pub
+          AllowUsers $(id -un)
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          AuthenticationMethods publickey
+          AllowTcpForwarding local
+          GatewayPorts no
+          X11Forwarding no
+          AllowAgentForwarding no
+          UsePAM yes
+          Subsystem sftp internal-sftp
+          EOF
+          sudo -n mkdir -p /run/sshd
+          sudo -n /usr/sbin/sshd -f "$lab/server.conf"
+          phase local-ssh
+          ssh ci-local sudo -n true
+          phase cluster-config
+          cat >cluster.toml <<EOF
+          [release]
+          url = "https://storage.googleapis.com/virtax-releases"
+          version = "0.1.28"
+          [cluster]
+          ssh = "ci-local"
+          at = "$addr"
+          name_servers = ["1.1.1.1", "8.8.8.8"]
+          [[cluster.ranges]]
+          name = "ports"
+          use = "ports"
+          blocks = ["$addr/32"]
+          only = [{ from = 30100, to = 30119 }]
+          [[cluster.ranges]]
+          name = "lab"
+          use = "ports"
+          blocks = ["192.0.2.10/32"]
+          only = [{ from = 52000, to = 52005 }]
+          [cluster.worker]
+          outside = "$iface"
+          [[control]]
+          name = "ctl-0"
+          api_listen = "127.0.0.1:7400"
+          [[worker]]
+          name = "worker-0"
+          [worker.storage.pools.local]
+          file = "/var/lib/virtax/pool.img"
+          size = "8GiB"
+          [[ingress]]
+          name = "ingress-0"
+          addresses = ["$addr"]
+          EOF
+          ./virtax-install-linux-x86_64 up cluster.toml --dry-run
+          phase installation
+          timeout -k 10s 420s ./virtax-install-linux-x86_64 up cluster.toml
+          phase services
+          [[ -d /sys/module/virtax_host ]]
+          dkms status | grep -F "$(uname -r)" | grep -i virtax | grep -q installed
+          for svc in control worker storage ingress; do
+            systemctl is-active --quiet "virtax-$svc.service"
+            note "$svc=active"
+          done
+          note 'virtax_host=loaded dkms=installed'
+          phase cluster-api
+          export VIRTAX_API="127.0.0.1:7400"
+          VIRTAX_API_KEY=$(<.virtax-state/api-key)
+          [[ -n $VIRTAX_API_KEY ]]
+          export VIRTAX_API_KEY
+          vx() { timeout -k 5s 120s ./vx "$@"; }
+          vx cluster version --json >version.json
+          jq -e '.build!=null and ((.differing // [])|length==0)' version.json
+          phase pool
+          vx cluster pool --json | jq -e 'type=="object" and length>0'
+          phase nodes
+          vx node list --json >nodes.json
+          jq -e '(.controls|length)==1 and (.members|length)==2' nodes.json
+          for name in ctl-0 worker-0 ingress-0; do grep -Fq "$name" nodes.json; done
+          note 'nodes=3 control=1 members=2 pool=readable build=consistent'
+          phase baseline
+          inventory() {
+            for kind in machine disk port; do
+              vx "$kind" list --json | jq -e --arg key "${kind}s" 'has($key) and (.[$key]|type=="array" and length==0)'
+            done
+          }
+          inventory
+          phase address-scope
+          vx range list --json >ranges.json
+          jq -e '(.ranges|length)==2 and ([.ranges[]|select(.name=="lab" and .use=="ports" and .blocks==["192.0.2.10/32"] and ((.held // [])|length)==0)]|length)==1' ranges.json
+          jq -e --arg host "$addr" '[.ranges[]|select(.name=="ports" and .use=="ports" and .blocks==[($host+"/32")] and .held[0].address==$host and .held[0].by=="ingress-0" and (.held|length)==1)]|length==1' ranges.json
+          ip -j -4 addr show | jq -e 'all(.[].addr_info[]; .local!="192.0.2.10")'
+          note 'lab=unheld separate_ingress=yes'
+          phase topology
+          jq -e '.build=="c4473dc9b62ba4b2" and .rules==15' version.json
+          jq -e '.controls[0].at | endswith(".251")' nodes.json
+          note 'topology=consistent loopback_api=yes rules=15'
+          phase reservation
+          port=$(vx port allocate lab tcp --address 192.0.2.10 --port 52000 --name ci-hold --json | jq -er .id)
+          vx port get "$port" --json | jq -e --arg id "$port" '.id==$id and (.port|tonumber)==52000 and .to==null and .protocol=="tcp"'
+          result=0
+          vx port allocate lab tcp --address 192.0.2.10 --port 52000 --name ci-duplicate --json || result=$?
+          [[ $result == 4 ]]
+          vx port list --json | jq -e --arg id "$port" '(.ports|length)==1 and .ports[0].id==$id'
+          vx port release "$port"
+          inventory
+          note 'reservation=held duplicate=conflict original=preserved release=verified'
+          phase image
+          image=docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          boot=$(vx disk from-image "$image" --name ci-boot --json | jq -er .id)
+          phase image-wait
+          vx disk wait "$boot"
+          note 'boot_disk=ready'
+          phase guest-start
+          vm=$(vx machine create "$boot" --name ci-vm --wait --json -- sleep 300 | jq -er .id)
+          phase guest-readback
+          vx machine get "$vm" --json | jq -e --arg id "$vm" '.id==$id and (.phase|ascii_downcase|endswith("running"))'
+          note 'machine=running'
+          phase guest-exec
+          answer=$(vx machine exec "$vm" -- sh -c 'printf "%s:%s" "$(uname -m)" "$((19 + 23))"')
+          [[ $answer == x86_64:42 ]]
+          note "guest_exec=$answer"
+          phase teardown
+          vx machine stop "$vm" --wait
+          vx machine remove "$vm" --disks boot
+          inventory
+          note 'verified_empty=machines,disks,ports'
